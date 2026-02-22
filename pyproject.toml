@@ -1,7 +1,7 @@
 [project]
 name = "vibe-supervisor"
 version = "0.1.0"
-description = "Cluster and analyze your Claude Code prompts to see what you actually ask your AI assistant about."
+description = "Analyze your Claude Code usage patterns from session transcripts."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
