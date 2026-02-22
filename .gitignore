@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+# Local tool/runtime state
+.beads/
+.gitattributes
+.claude/
+.model_cache/
+.perles/
+.pytest_cache/
+.ruff_cache/

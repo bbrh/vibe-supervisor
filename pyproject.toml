@@ -1,0 +1,22 @@
+[project]
+name = "vibe-supervisor"
+version = "0.1.0"
+description = "Cluster and analyze your Claude Code prompts to see what you actually ask your AI assistant about."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "sentence-transformers>=3.0.0",
+    "umap-learn>=0.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+    "ruff>=0.15.0",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
