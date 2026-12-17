@@ -11,6 +11,7 @@ wheels/
 
 # Local tool/runtime state
 .beads/
+.beads.gate.lock
 .gitattributes
 .claude/
 .model_cache/
