@@ -2,13 +2,14 @@
 
 import json
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 from sklearn.cluster import HDBSCAN
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_distances, cosine_similarity
+from sklearn.metrics.pairwise import cosine_distances
+
+from timestamps import iso_week_key, utc_day
 
 
 def reduce_embeddings(embeddings: np.ndarray, n_components: int = 15) -> np.ndarray:
@@ -31,6 +32,54 @@ def reduce_embeddings(embeddings: np.ndarray, n_components: int = 15) -> np.ndar
         random_state=42,
     )
     return reducer.fit_transform(embeddings)
+
+
+def unique_rows(embeddings: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the distinct rows in first-occurrence order and the inverse map.
+
+    Rows are equal when all their values are equal. unique[inverse] is equal
+    to embeddings, with one inverse entry for each input row.
+    """
+    _, first, inverse = np.unique(embeddings, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(order.size)
+    return embeddings[first[order]], rank[inverse.reshape(-1)]
+
+
+def unify_duplicate_labels(
+    labels: np.ndarray, inverse: np.ndarray, min_cluster_size: int
+) -> np.ndarray:
+    """Give all copies of one distinct row the same cluster label.
+
+    HDBSCAN can split identical points when a row has fewer copies than
+    min_samples. The copies then tie in mutual reachability, and the tie is
+    broken in an arbitrary order. A split row goes to the cluster that has
+    most of its copies (the lower label wins a tie). The row is noise only if
+    no copy is in a cluster. A cluster that falls below min_cluster_size
+    because of this change becomes noise. Labels are then numbered from 0.
+    """
+    labels = np.asarray(labels).copy()
+    n_groups = int(inverse.max()) + 1
+    lowest = np.full(n_groups, np.iinfo(labels.dtype).max, dtype=labels.dtype)
+    np.minimum.at(lowest, inverse, labels)
+    highest = np.full(n_groups, -1, dtype=labels.dtype)
+    np.maximum.at(highest, inverse, labels)
+    split_groups = np.flatnonzero(lowest != highest)
+    if split_groups.size == 0:
+        return labels
+
+    for group in split_groups:
+        members = inverse == group
+        copies = labels[members]
+        values, counts = np.unique(copies[copies != -1], return_counts=True)
+        labels[members] = values[np.argmax(counts)]
+
+    ids, sizes = np.unique(labels[labels != -1], return_counts=True)
+    unified = np.full_like(labels, -1)
+    for new_id, old_id in enumerate(ids[sizes >= min_cluster_size]):
+        unified[labels == old_id] = new_id
+    return unified
 
 
 def cluster_embeddings(
@@ -69,26 +118,42 @@ def cluster_keywords(texts: list[str], top_n: int = 10) -> list[str]:
 def top_messages_for_cluster(
     embeddings: np.ndarray, indices: list[int], messages: list[dict], top_n: int = 10
 ) -> list[dict]:
-    """Return the top_n messages closest to the cluster centroid."""
+    """Return up to top_n messages closest to the cluster centroid.
+
+    Messages are distinct by content_processed. The first occurrence in
+    centroid-distance order wins. The ranking walks the whole cluster until
+    top_n distinct messages are found.
+    """
     cluster_vecs = embeddings[indices]
     centroid = cluster_vecs.mean(axis=0, keepdims=True)
     dists = cosine_distances(centroid, cluster_vecs).flatten()
-    ranked = np.argsort(dists)[:top_n]
-    return [messages[indices[r]] for r in ranked]
+    ranked = np.argsort(dists, kind="stable")
+
+    seen: set[str] = set()
+    top: list[dict] = []
+    for r in ranked:
+        msg = messages[indices[r]]
+        text = msg["content_processed"]
+        if text in seen:
+            continue
+        seen.add(text)
+        top.append(msg)
+        if len(top) == top_n:
+            break
+    return top
 
 
 def time_distribution(messages: list[dict], indices: list[int]) -> dict:
-    """Compute temporal distribution for a cluster's messages."""
+    """Compute temporal distribution for a cluster's messages.
+
+    The dates and the ISO weeks are UTC. `timestamps.utc_day` reads each timestamp, the same
+    as in `group_by_week`. A message without a usable timestamp is not counted.
+    """
     dates = []
     for i in indices:
-        ts = messages[i].get("timestamp", "")
-        if not ts:
-            continue
-        try:
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-            dates.append(dt.date())
-        except (ValueError, AttributeError):
-            continue
+        day = utc_day(messages[i].get("timestamp"))
+        if day is not None:
+            dates.append(day)
 
     if not dates:
         return {"first": None, "last": None, "days_active": 0, "weekly": {}}
@@ -98,10 +163,7 @@ def time_distribution(messages: list[dict], indices: list[int]) -> dict:
     last = dates[-1]
 
     # Count messages per ISO week (YYYY-Www)
-    weekly = Counter()
-    for d in dates:
-        iso = d.isocalendar()
-        weekly[f"{iso[0]}-W{iso[1]:02d}"] += 1
+    weekly = Counter(iso_week_key(d) for d in dates)
 
     return {
         "first": first.isoformat(),
@@ -112,96 +174,92 @@ def time_distribution(messages: list[dict], indices: list[int]) -> dict:
 
 
 def group_by_week(messages: list[dict], indices: list[int]) -> dict[str, list[int]]:
-    """Group message indices by ISO week string (YYYY-Www)."""
+    """Group message indices by UTC ISO week string (YYYY-Www).
+
+    `timestamps.utc_day` reads each timestamp, the same as in `time_distribution`. A message
+    without a usable timestamp is in no week.
+    """
     weeks: dict[str, list[int]] = {}
     for i in indices:
-        ts = messages[i].get("timestamp", "")
-        if not ts:
+        day = utc_day(messages[i].get("timestamp"))
+        if day is None:
             continue
-        try:
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
-            continue
-        iso = dt.date().isocalendar()
-        week_key = f"{iso[0]}-W{iso[1]:02d}"
-        weeks.setdefault(week_key, []).append(i)
+        weeks.setdefault(iso_week_key(day), []).append(i)
     return weeks
 
 
-def rolling_persistence(
-    embeddings: np.ndarray,
-    messages: list[dict],
-    global_labels: np.ndarray,
-    min_cluster_size: int = 10,
-    min_samples: int | None = None,
-    threshold: float = 0.7,
-) -> dict[int, dict]:
-    """Run per-week clustering and match to global clusters.
+MIN_PERSISTENCE_WEEKS = 3
+INSUFFICIENT_DATA = "insufficient-data"
 
-    Returns a dict mapping global cluster label to persistence info:
-        {"matched_weeks": int, "total_weeks": int, "score": float, "label": str}
+
+def rolling_persistence(messages: list[dict], global_labels: np.ndarray) -> dict[int, dict]:
+    """Measure in how many ISO weeks each global cluster has messages.
+
+    The function uses the global cluster labels. It does not cluster again.
+    The function gets the week of each message from group_by_week.
+
+    Returns a dict that maps each global cluster label (not noise) to:
+        {"matched_weeks": int, "total_weeks": int, "score": float | None,
+         "label": str, "undated_messages": int}
+
+    Definitions:
+      - matched_weeks (numerator): the number of ISO weeks that contain one or
+        more messages of the cluster. It is equal to the number of keys in
+        the cluster's time.weekly.
+      - total_weeks (denominator): the number of ISO weeks that contain one or
+        more dated messages of any cluster, noise included. It is the same
+        for all clusters. A week without messages is not counted, because
+        that week gives no data about any topic. The size of a week does not
+        change the count.
+      - score: matched_weeks / total_weeks, rounded to 2 decimals.
+      - label: "one-off" if matched_weeks is 1 or score <= 0.2, "recurring"
+        if score <= 0.7, else "sustained".
+      - undated_messages: the number of messages of the cluster without a
+        timestamp that group_by_week can read. These messages are in no week.
+        They do not change matched_weeks or total_weeks.
+
+    Insufficient evidence: score is None and label is "insufficient-data" if
+    total_weeks < MIN_PERSISTENCE_WEEKS, or if the cluster has no dated
+    message (matched_weeks is 0). This result does not mean that the topic
+    is absent.
     """
-    all_indices = list(range(len(messages)))
-    weeks = group_by_week(messages, all_indices)
-
-    # Compute global cluster centroids (skip noise label -1)
-    global_cluster_ids = sorted(set(global_labels) - {-1})
-    if not global_cluster_ids:
+    labels = np.asarray(global_labels)
+    cluster_ids = sorted({int(lb) for lb in labels.tolist()} - {-1})
+    if not cluster_ids:
         return {}
 
-    global_centroids = {}
-    for cid in global_cluster_ids:
-        mask = global_labels == cid
-        global_centroids[cid] = embeddings[mask].mean(axis=0)
+    weeks = group_by_week(messages, list(range(len(messages))))
+    total_weeks = len(weeks)
 
-    centroid_matrix = np.array([global_centroids[cid] for cid in global_cluster_ids])
+    matched_weeks = Counter()
+    dated_messages = Counter()
+    for week_indices in weeks.values():
+        week_counts = Counter(int(labels[i]) for i in week_indices)
+        for cid, count in week_counts.items():
+            matched_weeks[cid] += 1
+            dated_messages[cid] += count
 
-    # Track which global clusters are matched in each week
-    matched: dict[int, set[str]] = {cid: set() for cid in global_cluster_ids}
-    clusterable_weeks: set[str] = set()
-
-    window_min_cluster_size = max(3, min_cluster_size // 2)
-
-    for week_key, week_indices in weeks.items():
-        if len(week_indices) < window_min_cluster_size:
-            continue
-        clusterable_weeks.add(week_key)
-
-        week_embeddings = embeddings[week_indices]
-        week_min_samples = min_samples
-        if week_min_samples is not None and week_min_samples >= len(week_indices):
-            week_min_samples = max(1, len(week_indices) - 1)
-        week_labels = cluster_embeddings(
-            week_embeddings,
-            min_cluster_size=window_min_cluster_size,
-            min_samples=week_min_samples,
-        )
-
-        week_cluster_ids = sorted(set(week_labels) - {-1})
-        for wc in week_cluster_ids:
-            mask = week_labels == wc
-            week_centroid = week_embeddings[mask].mean(axis=0, keepdims=True)
-            sims = cosine_similarity(week_centroid, centroid_matrix).flatten()
-            best_idx = int(np.argmax(sims))
-            if sims[best_idx] >= threshold:
-                matched[global_cluster_ids[best_idx]].add(week_key)
-
-    total_weeks = len(clusterable_weeks)
     result = {}
-    for cid in global_cluster_ids:
-        n_matched = len(matched[cid])
-        score = n_matched / total_weeks if total_weeks > 0 else 0.0
-        if score <= 0.2:
-            label = "one-off"
-        elif score <= 0.7:
-            label = "recurring"
+    for cid in cluster_ids:
+        n_matched = matched_weeks[cid]
+        if total_weeks < MIN_PERSISTENCE_WEEKS or n_matched == 0:
+            score = None
+            label = INSUFFICIENT_DATA
         else:
-            label = "sustained"
+            score = n_matched / total_weeks
+            if n_matched == 1 or score <= 0.2:
+                label = "one-off"
+            elif score <= 0.7:
+                label = "recurring"
+            else:
+                label = "sustained"
+            score = round(score, 2)
         result[cid] = {
             "matched_weeks": n_matched,
             "total_weeks": total_weeks,
-            "score": round(score, 2),
+            "score": score,
             "label": label,
+            "undated_messages": int((labels == cid).sum()) - dated_messages[cid],
         }
     return result
 
@@ -221,20 +279,12 @@ def build_cluster_report(
         top_msgs = top_messages_for_cluster(embeddings, indices, messages)
         keywords = cluster_keywords(texts)
         time_dist = time_distribution(messages, indices)
-        # Deduplicate top messages by content_processed, preserving order
-        seen = set()
-        unique_top = []
-        for m in top_msgs:
-            text = m["content_processed"]
-            if text not in seen:
-                seen.add(text)
-                unique_top.append(text)
         entry = {
             "cluster": int(label),
             "size": len(indices),
             "keywords": keywords,
             "time": time_dist,
-            "top_messages": unique_top,
+            "top_messages": [m["content_processed"] for m in top_msgs],
         }
         if persistence and label in persistence:
             entry["persistence"] = persistence[label]
@@ -249,10 +299,28 @@ def run_cluster(
     min_samples: int | None = None,
     n_components: int = 15,
 ) -> list[dict]:
-    """Full clustering pipeline. Returns cluster report and prints summary."""
+    """Full clustering pipeline. Returns cluster report and prints summary.
+
+    embeddings has one row for each message. Identical rows (copies of one
+    prompt) are reduced once, so all copies get the same coordinates. UMAP
+    parameters come from the number of distinct rows. HDBSCAN then clusters
+    one row for each message, so the frequency of a prompt adds to density,
+    and min_cluster_size and min_samples count messages.
+    """
     n_messages = len(messages)
     if n_messages < 2:
         print("Not enough messages to cluster (<2); marking all messages as noise.")
+        labels = np.full(n_messages, -1, dtype=int)
+        return build_cluster_report(embeddings, messages, labels, persistence={})
+
+    unique, inverse = unique_rows(embeddings)
+    n_unique = unique.shape[0]
+    if n_unique < 2:
+        # HDBSCAN never selects one cluster that holds all points.
+        print(
+            f"All {n_messages} messages have the same embedding; "
+            "marking all messages as noise."
+        )
         labels = np.full(n_messages, -1, dtype=int)
         return build_cluster_report(embeddings, messages, labels, persistence={})
 
@@ -271,8 +339,11 @@ def run_cluster(
             f"{min_samples} → {effective_min_samples} for {n_messages} messages."
         )
 
-    print(f"Reducing {embeddings.shape[1]}d → {n_components}d with UMAP...")
-    reduced = reduce_embeddings(embeddings, n_components=n_components)
+    print(
+        f"Reducing {n_unique} unique vectors "
+        f"{embeddings.shape[1]}d → {n_components}d with UMAP..."
+    )
+    reduced = reduce_embeddings(unique, n_components=n_components)[inverse]
 
     print(
         f"Clustering {n_messages} messages "
@@ -283,16 +354,13 @@ def run_cluster(
         min_cluster_size=effective_min_cluster_size,
         min_samples=effective_min_samples,
     )
+    labels = unify_duplicate_labels(labels, inverse, effective_min_cluster_size)
 
     n_clusters = len(set(labels) - {-1})
     n_noise = int((labels == -1).sum())
     print(f"Clusters: {n_clusters}, noise: {n_noise}")
 
-    persistence = rolling_persistence(
-        reduced, messages, labels,
-        min_cluster_size=effective_min_cluster_size,
-        min_samples=effective_min_samples,
-    )
+    persistence = rolling_persistence(messages, labels)
 
     report = build_cluster_report(embeddings, messages, labels, persistence=persistence)
     return report
@@ -321,10 +389,19 @@ def print_report(report: list[dict]):
 
         p = c.get("persistence")
         if p:
-            print(
-                f"Persistence: {p['matched_weeks']}/{p['total_weeks']} weeks "
-                f"({p['score']:.2f}) — {p['label']}"
-            )
+            weeks = f"{p['matched_weeks']}/{p['total_weeks']} weeks"
+            if p["score"] is None:
+                if p["total_weeks"] < MIN_PERSISTENCE_WEEKS:
+                    reason = f"fewer than {MIN_PERSISTENCE_WEEKS} weeks with messages"
+                else:
+                    reason = "no dated messages in this cluster"
+                line = f"Persistence: {weeks} — insufficient data ({reason})"
+            else:
+                line = f"Persistence: {weeks} ({p['score']:.2f}) — {p['label']}"
+            undated = p.get("undated_messages", 0)
+            if undated:
+                line += f"; {undated} undated messages not counted"
+            print(line)
 
         print("Top messages:")
         for i, msg in enumerate(c["top_messages"], 1):
